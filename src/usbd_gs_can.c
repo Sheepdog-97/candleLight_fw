@@ -48,6 +48,22 @@
 
 static volatile bool is_usb_suspend_cb;
 
+#ifdef CONFIG_USB_REMOTE_WAKEUP
+#define USB_REMOTE_WAKEUP_FRAME_THRESHOLD 3U
+#define USB_REMOTE_WAKEUP_WINDOW_US       200000U
+#define USB_REMOTE_WAKEUP_GUARD_US        500000U
+#define USB_REMOTE_WAKEUP_RETRY_US        250000U
+#define USB_REMOTE_WAKEUP_SIGNAL_MS       10U
+#define USB_REMOTE_WAKEUP_MAX_ATTEMPTS    20U
+
+static USBD_HandleTypeDef *usb_device;
+static uint32_t remote_wakeup_suspend_start_us;
+static uint32_t remote_wakeup_window_start_us;
+static uint32_t remote_wakeup_last_attempt_us;
+static uint8_t remote_wakeup_frame_count;
+static uint8_t remote_wakeup_attempts;
+#endif
+
 /* Configuration Descriptor */
 static const uint8_t USBD_GS_CAN_CfgDesc[USB_CAN_CONFIG_DESC_SIZ] =
 {
@@ -60,7 +76,11 @@ static const uint8_t USBD_GS_CAN_CfgDesc[USB_CAN_CONFIG_DESC_SIZ] =
 	0x02,                             /* bNumInterfaces */
 	0x01,                             /* bConfigurationValue */
 	USBD_IDX_CONFIG_STR,              /* iConfiguration */
+#ifdef CONFIG_USB_REMOTE_WAKEUP
+	0xA0,                             /* bmAttributes: bus powered, remote wake */
+#else
 	0x80,                             /* bmAttributes */
+#endif
 	0x4B,                             /* MaxPower 150 mA */
 	/*---------------------------------------------------------------------------*/
 
@@ -567,6 +587,20 @@ static const led_seq_step_t led_identify_seq[] = {
 	{ .state = 0x00, .time_in_10ms = 0 }
 };
 
+#ifdef CONFIG_USB_REMOTE_WAKEUP
+/*
+ * Linux gs_usb closes can0 during system suspend and sends
+ * GS_CAN_MODE_RESET shortly before arming USB remote wake. Delay that reset
+ * long enough for the USB suspend callback to identify and cancel it.
+ */
+#define USB_REMOTE_WAKEUP_RESET_DELAY_US 250000U
+
+static bool remote_wakeup_reset_pending;
+static uint32_t remote_wakeup_reset_requested_us;
+static USBD_GS_CAN_HandleTypeDef *remote_wakeup_reset_hcan;
+static can_data_t *remote_wakeup_reset_channel;
+#endif
+
 static uint8_t USBD_GS_CAN_EP0_RxReady(USBD_HandleTypeDef *pdev) {
 
 	USBD_GS_CAN_HandleTypeDef *hcan = pdev->pClassData;
@@ -632,8 +666,25 @@ static uint8_t USBD_GS_CAN_EP0_RxReady(USBD_HandleTypeDef *pdev) {
 			const struct gs_device_mode *mode = &ep0->mode;
 
 			if (mode->mode == GS_CAN_MODE_RESET) {
+#ifdef CONFIG_USB_REMOTE_WAKEUP
+				/*
+				 * Defer the reset. The USB suspend callback cancels it
+				 * when this close is part of system suspend.
+				 */
+				remote_wakeup_reset_hcan = hcan;
+				remote_wakeup_reset_channel = channel;
+				remote_wakeup_reset_requested_us = timer_get();
+				remote_wakeup_reset_pending = true;
+#else
 				can_disable(hcan, channel);
+#endif
 			} else if (mode->mode == GS_CAN_MODE_START) {
+#ifdef CONFIG_USB_REMOTE_WAKEUP
+				/* A reopen supersedes any delayed close/reset. */
+				remote_wakeup_reset_pending = false;
+				remote_wakeup_reset_hcan = NULL;
+				remote_wakeup_reset_channel = NULL;
+#endif
 				if (!can_check_feature_ok(channel, mode->feature))
 					goto out_fail;
 
@@ -873,8 +924,92 @@ USBD_ClassTypeDef USBD_GS_CAN = {
 uint8_t USBD_GS_CAN_Init(USBD_GS_CAN_HandleTypeDef *hcan, USBD_HandleTypeDef *pdev)
 {
 	pdev->pClassData = hcan;
+#ifdef CONFIG_USB_REMOTE_WAKEUP
+	usb_device = pdev;
+#endif
 
 	return USBD_OK;
+}
+
+void USBD_GS_CAN_ProcessDeferredReset(void)
+{
+#ifdef CONFIG_USB_REMOTE_WAKEUP
+	if (!remote_wakeup_reset_pending)
+		return;
+
+	if ((uint32_t)(timer_get() - remote_wakeup_reset_requested_us) <
+		USB_REMOTE_WAKEUP_RESET_DELAY_US)
+		return;
+
+	remote_wakeup_reset_pending = false;
+
+	if (remote_wakeup_reset_hcan && remote_wakeup_reset_channel)
+		can_disable(remote_wakeup_reset_hcan,
+			    remote_wakeup_reset_channel);
+
+	remote_wakeup_reset_hcan = NULL;
+	remote_wakeup_reset_channel = NULL;
+#endif
+}
+
+bool USBD_GS_CAN_NotifyCanActivity(void)
+{
+#ifdef CONFIG_USB_REMOTE_WAKEUP
+	uint32_t now;
+	PCD_HandleTypeDef *hpcd;
+
+	if (!is_usb_suspend_cb)
+		return false;
+
+	/*
+	 * Every frame received while USB is suspended must be recycled by
+	 * the caller instead of being queued for an inactive USB endpoint.
+	 */
+	if (!usb_device || !usb_device->dev_remote_wakeup)
+		return true;
+
+	now = timer_get();
+
+	if ((uint32_t)(now - remote_wakeup_suspend_start_us) <
+		USB_REMOTE_WAKEUP_GUARD_US)
+		return true;
+
+	if (!remote_wakeup_frame_count ||
+		(uint32_t)(now - remote_wakeup_window_start_us) >
+			USB_REMOTE_WAKEUP_WINDOW_US) {
+		remote_wakeup_window_start_us = now;
+		remote_wakeup_frame_count = 1U;
+		return true;
+	}
+
+	if (remote_wakeup_frame_count < USB_REMOTE_WAKEUP_FRAME_THRESHOLD)
+		remote_wakeup_frame_count++;
+
+	if (remote_wakeup_frame_count < USB_REMOTE_WAKEUP_FRAME_THRESHOLD)
+		return true;
+
+	if (remote_wakeup_attempts &&
+		(uint32_t)(now - remote_wakeup_last_attempt_us) <
+			USB_REMOTE_WAKEUP_RETRY_US)
+		return true;
+
+	if (remote_wakeup_attempts >= USB_REMOTE_WAKEUP_MAX_ATTEMPTS)
+		return true;
+
+	remote_wakeup_frame_count = 0U;
+	remote_wakeup_window_start_us = now;
+	remote_wakeup_last_attempt_us = now;
+	remote_wakeup_attempts++;
+
+	hpcd = (PCD_HandleTypeDef *)usb_device->pData;
+	USB_ActivateRemoteWakeup(hpcd->Instance);
+	HAL_Delay(USB_REMOTE_WAKEUP_SIGNAL_MS);
+	USB_DeActivateRemoteWakeup(hpcd->Instance);
+
+	return true;
+#else
+	return false;
+#endif
 }
 
 bool USBD_GS_CAN_CustomDeviceRequest(USBD_HandleTypeDef *pdev, USBD_SetupReqTypedef *req)
@@ -1031,6 +1166,24 @@ bool USBD_GS_CAN_DfuDetachRequested(USBD_HandleTypeDef *pdev)
 // Handle USB suspend event
 void USBD_GS_CAN_SuspendCallback(USBD_HandleTypeDef *pdev)
 {
+#ifdef CONFIG_USB_REMOTE_WAKEUP
+	/*
+	 * The preceding GS_CAN_MODE_RESET came from Linux closing can0 for
+	 * system suspend. Keep BxCAN and its transceiver active for wake.
+	 */
+	remote_wakeup_reset_pending = false;
+	remote_wakeup_reset_hcan = NULL;
+	remote_wakeup_reset_channel = NULL;
+
+	/* Keep the configured CAN controller active as the wake detector. */
+	usb_device = pdev;
+	remote_wakeup_suspend_start_us = timer_get();
+	remote_wakeup_window_start_us = 0U;
+	remote_wakeup_last_attempt_us = 0U;
+	remote_wakeup_frame_count = 0U;
+	remote_wakeup_attempts = 0U;
+	is_usb_suspend_cb = true;
+#else
 	// Disable CAN and go off bus on USB suspend
 	USBD_GS_CAN_HandleTypeDef *hcan = pdev->pClassData;
 
@@ -1041,9 +1194,16 @@ void USBD_GS_CAN_SuspendCallback(USBD_HandleTypeDef *pdev)
 	}
 
 	is_usb_suspend_cb = true;
+#endif
 }
 
 void USBD_GS_CAN_ResumeCallback(USBD_HandleTypeDef __maybe_unused *pdev)
 {
 	is_usb_suspend_cb = false;
+#ifdef CONFIG_USB_REMOTE_WAKEUP
+	remote_wakeup_window_start_us = 0U;
+	remote_wakeup_last_attempt_us = 0U;
+	remote_wakeup_frame_count = 0U;
+	remote_wakeup_attempts = 0U;
+#endif
 }

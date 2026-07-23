@@ -94,6 +94,8 @@ int main(void)
 	}
 
 	while (1) {
+		USBD_GS_CAN_ProcessDeferredReset();
+
 		for (unsigned int i = 0; i < ARRAY_SIZE(hGS_CAN.channels); i++) {
 			can_data_t *channel = &hGS_CAN.channels[i];
 

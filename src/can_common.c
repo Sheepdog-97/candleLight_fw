@@ -290,6 +290,16 @@ void CAN_ReceiveFrame(USBD_GS_CAN_HandleTypeDef *hcan, can_data_t *channel)
 		return;
 	}
 
+	/*
+	 * During USB suspend, use the frame for wake detection and recycle it
+	 * immediately. USB cannot drain list_to_host while suspended.
+	 */
+	if (USBD_GS_CAN_NotifyCanActivity()) {
+		list_add_tail_locked(&frame_object->list, &hcan->list_frame_pool);
+		led_indicate_trx(&channel->leds, LED_RX);
+		return;
+	}
+
 	frame->echo_id = GS_HOST_FRAME_ECHO_ID_RX; // not an echo frame
 	frame->reserved = 0;
 

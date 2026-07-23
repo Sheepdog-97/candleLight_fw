@@ -339,6 +339,8 @@ THE SOFTWARE.
 	#define USBD_MANUFACTURER_STRING "bytewerk"
 	#define DFU_INTERFACE_STRING_FS	 "candleLight firmware upgrade interface"
 
+	#define CONFIG_USB_REMOTE_WAKEUP 1
+
 	#define TIM2_CLOCK_SPEED		 48000000
 
 	#define CAN_INTERFACE			 CAN
