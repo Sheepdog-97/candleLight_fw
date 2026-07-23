@@ -1,3 +1,22 @@
+## CAN-triggered USB remote wake
+
+The `feature/can-remote-wake` branch adds USB remote-wakeup support for the `BOARD_candleLight` STM32F072XB target.
+
+When the host enters Linux `s2idle`, the firmware keeps the configured CAN controller and transceiver active. Incoming CAN traffic is monitored while USB is suspended, and qualifying traffic causes the adapter to issue a USB remote-wakeup signal.
+
+The implementation also works around the Linux `gs_usb` driver sending `GS_CAN_MODE_RESET` shortly before USB suspend. That reset is deferred for 250 ms and cancelled when USB suspend begins, allowing the CAN controller to remain active as the wake source. A normal interface shutdown still applies the reset after the delay.
+
+Additional behaviour:
+
+* USB configuration advertises remote-wakeup capability.
+* Three CAN frames within 200 ms are required before signalling wake.
+* Wake detection starts after a 500 ms suspend guard period.
+* Suspended CAN frames are recycled rather than queued to an inactive USB endpoint.
+* Wake signalling may be retried at 250 ms intervals, up to 20 attempts.
+* Normal firmware behaviour is unchanged when `CONFIG_USB_REMOTE_WAKEUP` is disabled.
+
+This implementation was built and tested on a candleLight STM32F072XB adapter connected directly to a Microsoft Surface Pro running Linux with `s2idle`.
+
 # candleLight_gsusb
 [![Build](https://github.com/candle-usb/candleLight_fw/actions/workflows/ci.yml/badge.svg)](https://github.com/candle-usb/candleLight_fw/actions)
 
